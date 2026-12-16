@@ -1,4 +1,4 @@
-# Codex Token HUD installer
+﻿# Codex Token HUD installer
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'CodexTokenHUD'),
@@ -10,7 +10,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$version = '1.4.1'
+$version = '1.5.3'
 
 function Resolve-Source([string]$relative, [string]$probe) {
     $path = Join-Path $root $relative
@@ -38,6 +38,7 @@ if (Test-Path -LiteralPath $oldPidFile) {
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 Copy-Item -LiteralPath (Join-Path $srcHud 'overlay.ps1') -Destination $InstallDir -Force
+Copy-Item -LiteralPath (Join-Path $srcHud 'speed.ps1') -Destination $InstallDir -Force
 Copy-Item -LiteralPath (Join-Path $srcHud 'start.cmd') -Destination $InstallDir -Force
 Copy-Item -LiteralPath (Join-Path $srcHud 'launch.vbs') -Destination $InstallDir -Force
 Copy-Item -LiteralPath (Join-Path $srcHud 'stop.cmd') -Destination $InstallDir -Force

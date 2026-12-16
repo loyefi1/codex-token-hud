@@ -1,7 +1,7 @@
 ﻿# Build the release ZIP (Windows PowerShell 5.1+ / PowerShell 7)
 [CmdletBinding()]
 param(
-    [string]$Version = '1.4.1'
+    [string]$Version = '1.5.3'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -21,6 +21,7 @@ Copy-Item -LiteralPath (Join-Path $root 'README.zh-CN.md') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE') -Destination $stage
 
 Copy-Item -LiteralPath (Join-Path $root 'src\hud\overlay.ps1') -Destination $stage
+Copy-Item -LiteralPath (Join-Path $root 'src\hud\speed.ps1') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'src\hud\start.cmd') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'src\hud\launch.vbs') -Destination $stage
 Copy-Item -LiteralPath (Join-Path $root 'src\hud\stop.cmd') -Destination $stage

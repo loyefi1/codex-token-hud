@@ -1,4 +1,30 @@
-# Changelog
+﻿# Changelog
+
+## 1.5.3
+
+- Match ChatGPT cloud conversations from the desktop catalog and show when local usage is unavailable.
+- Keep cloud conversation charges separate from daily Codex estimates.
+
+## 1.5.2
+
+- Read compressed .jsonl.zst history with zstd in memory, including detail panels.
+- Fall back to the local thread total when detailed usage is unavailable.
+
+## 1.5.1
+
+- Read the foreground document title using Windows UI Automation with OCR fallback.
+- Cache twelve recent sessions and support legacy token_count records.
+
+## 1.5.0
+
+- Match the foreground chat and reject ambiguous titles. Refresh segmented session files.
+- Estimate speed within a turn and show elapsed time, pending tools and possible stalls after 120 seconds without events.
+- Split CC Switch Codex session and local-day estimates by official and third-party route. Show imports and failures separately.
+
+## 1.4.2
+
+- Fix the broken CC Switch billing lookup that prevented the hover price popup from opening.
+- Self-detach from an interactive console so closing that PowerShell window no longer kills the HUD.
 
 ## 1.4.1
 

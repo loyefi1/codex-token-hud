@@ -11,7 +11,8 @@
 
 - **Magpie 费用**：右键 →「费用来源」→「Magpie」，可按模型查看 Magpie 导出的当前 Codex 会话美元费用和请求数。默认「自动」优先使用有记录的 CC Switch，再查询 Magpie。费用卡片打开时，Magpie 数据约每 30 秒在后台刷新。
 - **悬浮状态条**：显示模型、输出速度、累计 token、缓存命中率、上下文占比，样式对齐 DSH 的状态条。
-- **跟随对话切换**：用 Windows OCR 识别聊天区顶部的会话标题，通过 `session_index.jsonl` 映射到 Codex 会话，切换对话时数字跟着换。
+- **运行状态与今日费用**。显示本轮计时和工具等待状态，连续 120 秒没有事件时提示疑似停滞。CC Switch 费用按本地日期和渠道汇总。
+- **跟随对话切换**。优先通过 Windows UI 自动化读取前台标题，必要时使用 OCR。小窗缓存最近 12 个本地会话。
 - **只在前台显示**：ChatGPT/Codex 不是当前前台窗口或被最小化时自动隐藏。
 - **透明 / 半透明**：逐像素 alpha 的分层窗口，默认带一层半透明底（可关），文字始终可读。
 - **宽度自适应**：按文字实测宽度自动伸缩，`ccs-dp/cc/deepseek-v4.1-flash` 这种长模型名不会溢出。
@@ -28,7 +29,7 @@
 - ChatGPT 桌面端（带 Codex 的那个，包名 `OpenAI.Codex`）。
 - Windows PowerShell 5.1（系统自带）。
 - 可选：Node.js 18+（只有 HTML 看板需要）。
-- Windows OCR 语言包要覆盖 Codex 界面语言（中文一般是 `zh-Hans-CN`）；在「设置 → 时间和语言 → 语言」里安装。
+- 可选安装对应界面语言的 Windows OCR 语言包。读取压缩历史记录的明细需要将 zstd.exe 加入 PATH。
 
 ## 安装
 
@@ -66,17 +67,17 @@ ChatGPT/Codex 不在前台时状态条自动隐藏；ChatGPT 退出后继续在�
 
 ## 原理
 
-- 数据全部来自 `%USERPROFILE%\.codex` 下的本地文件：
+- 小窗从 %USERPROFILE%\.codex 读取以下本机会话数据。
   - `sessions/**/*.jsonl`：每次请求的 `token_usage_record`（旧日志回退到 `token_count`）。
   - `session_index.jsonl`：会话 id 与标题的映射，用于 OCR 匹配。
-- 悬浮条用 `PrintWindow` 截取 Codex 聊天区头部，调用 Windows 自带 OCR 识别标题，再用字符二元组相似度做模糊匹配。
+  - sqlite/codex.db 提供桌面端会话目录。小窗可以识别 ChatGPT 云端会话标题，目录本身不包含 Token 和费用明细。
 - 绘制用分层窗口 + `UpdateLayeredWindow` 逐像素 alpha；不注入、不修改 Codex 应用。
 - 不联网、不上报、不写入 Codex 目录，只读取日志和写自己的配置。
 
 ## 限制
 
 - 仅支持 Windows，且面向 ChatGPT/Codex 桌面端。
-- OCR 依赖系统语言包；标题被截断或装饰过多时可能认错，此时退回“最近更新的会话”。
+- 同名或截断标题可能无法识别。云端会话缺少本地明细时会提示用量不可用。官方渠道金额是用量估算，不能视为订阅扣费。
 - 看板是事后统计，需要运行 `update.cmd` 刷新。
 - Codex 会话格式可能随版本变化；解析做了容错，但不保证永远兼容。
 

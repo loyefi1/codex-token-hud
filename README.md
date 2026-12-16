@@ -11,7 +11,8 @@ A tiny always-on-top token usage overlay for the **ChatGPT / Codex desktop app o
 
 - **Magpie costs** — Right-click the bar and choose 费用来源 → Magpie to see the current Codex session’s per-model USD costs from `magpie usage --csv all`. Automatic mode prefers CC Switch when it has records. The Magpie export refreshes in the background while the cost card is open.
 - **Floating status bar** — model, output speed, total tokens, cache hit rate and context usage, styled after the DSH status strip.
-- **Follows the active conversation** — reads the chat header title with Windows OCR, maps it to a Codex thread through `session_index.jsonl`, and switches the numbers when you switch conversations.
+- **Activity and costs** — see elapsed time, tool waits, a possible stall after 120 seconds without events, and local-day CC Switch estimates by route.
+- **Conversation switching** — Windows UI Automation reads the foreground title. Windows OCR is the fallback. The HUD caches up to 12 local sessions.
 - **Only visible when ChatGPT/Codex is in the foreground** — hides when minimized or another app is active.
 - **Transparent / translucent** — per-pixel alpha layered window; toggle a translucent background for readability.
 - **Auto width** — the bar measures the text and resizes itself, so long model names such as `ccs-dp/cc/deepseek-v4.1-flash` never overflow.
@@ -28,7 +29,7 @@ A tiny always-on-top token usage overlay for the **ChatGPT / Codex desktop app o
 - ChatGPT desktop app (the one that ships Codex, `OpenAI.Codex`).
 - Windows PowerShell 5.1 (built in).
 - Optional: Node.js 18+ for the HTML dashboard.
-- The OCR language pack matching your Codex UI language (e.g. `zh-Hans-CN` or `en-US`); Windows Settings → Time & Language → Language.
+- Optional dependencies include the Windows OCR language pack for your UI language and `zstd.exe` on PATH for compressed history.
 
 ## Install
 
@@ -68,17 +69,17 @@ Dashboard: run `%LOCALAPPDATA%\CodexTokenHUD\update.cmd`, or use the HUD menu it
 
 ## How it works
 
-- All data comes from local files under `%USERPROFILE%\.codex`:
-  - `sessions/**/*.jsonl` — per-request `token_usage_record` events (fallback: `token_count`).
+- The HUD reads local conversation data from `%USERPROFILE%\.codex`.
+  - `sessions/**/*.jsonl` and `.jsonl.zst` contain request usage records.
   - `session_index.jsonl` — thread id ↔ title mapping for OCR matching.
-- The HUD captures the Codex chat header with `PrintWindow`, OCRs the title with the built-in Windows OCR engine, and fuzzy-matches it (character bigram similarity) against the thread index.
+  - `sqlite/codex.db` — desktop titles, including ChatGPT cloud conversations. Cloud titles alone do not provide token counts or charges.
 - Rendering uses a layered window with per-pixel alpha (`UpdateLayeredWindow`), so there is no injected code and no modification of the app.
 - No network requests, no telemetry, no writing into the Codex app; the HUD only reads logs and its own settings.
 
 ## Limitations
 
 - Windows only; built for the ChatGPT/Codex desktop app.
-- OCR depends on the installed Windows language pack and can misread truncated or heavily decorated titles; the HUD then falls back to the most recently updated thread.
+- Duplicate or truncated titles can prevent identification. Without local usage records, the HUD shows an unavailable status. Official CC Switch dollar amounts are estimates, separate from subscription payments.
 - The dashboard is an after-the-fact report; run `update.cmd` to refresh.
 - Codex session formats may change between releases; parsing is defensive but not future-proof.
 

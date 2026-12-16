@@ -49,6 +49,7 @@ public class CodexHud : Form
 
     public CodexHud()
     {
+        followTimer.Tick += delegate { AlignToTarget(); };
         FormBorderStyle = FormBorderStyle.None;
         StartPosition = FormStartPosition.Manual;
         TopMost = true;
@@ -62,7 +63,7 @@ public class CodexHud : Form
 
     public void SetScale(double s)
     {
-        if (s < 0.7) s = 0.7;
+        if (s < 1.15) s = 1.15;
         if (s > 1.7) s = 1.7;
         UiScale = s;
         if (fModel != null) fModel.Dispose();
@@ -114,12 +115,35 @@ public class CodexHud : Form
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); Render(); }
     protected override void OnResize(EventArgs e) { base.OnResize(e); if (!resizing) Render(); }
     protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); if (Visible) Render(); }
-    protected override void OnLocationChanged(EventArgs e)
+    private readonly Timer followTimer = new Timer { Interval = 16 };
+    private IntPtr followTarget;
+    private readonly System.Diagnostics.Stopwatch lastMove = new System.Diagnostics.Stopwatch();
+    public bool FollowingMotion { get { return lastMove.IsRunning && lastMove.ElapsedMilliseconds < 150; } }
+
+    public void SetFollowTarget(IntPtr target)
     {
-        base.OnLocationChanged(e);
-        if (!IsHandleCreated) return;
-        if (dragging) return;
-        Render();
+        if (target == followTarget) return;
+        followTarget = target;
+        followTimer.Stop();
+        lastMove.Reset();
+        if (target != IntPtr.Zero) { AlignToTarget(); followTimer.Start(); }
+    }
+
+    private void AlignToTarget()
+    {
+        Win32.RECT bounds;
+        if (!Visible || FixedPos || dragging || Win32.IsIconic(followTarget) ||
+            !Win32.GetWindowRect(followTarget, out bounds) || bounds.Right - bounds.Left <= 200 || bounds.Bottom - bounds.Top <= 200) return;
+        Point anchor = new Point(bounds.Right - Width - 24, bounds.Top + 48);
+        if (Location == anchor) return;
+        Location = anchor;
+        lastMove.Restart();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) followTimer.Dispose();
+        base.Dispose(disposing);
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
@@ -384,6 +408,8 @@ public class Win32
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetConsoleWindow();
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
 }
 
 public class CostPopup : Form
@@ -485,7 +511,7 @@ public class CostPopup : Form
 
     public void SetScale(double s)
     {
-        if (s < 0.7) s = 0.7;
+        if (s < 1.15) s = 1.15;
         if (s > 1.7) s = 1.7;
         _scale = s;
         if (_fText != null) _fText.Dispose();
@@ -703,6 +729,109 @@ $sqlCs = @'
 using System;
 using System.Runtime.InteropServices;
 
+// Only inspect record headers. Large tool outputs need no JSON deserialization.
+public class HudActivity {
+    string path;
+    long offset, stamp;
+    DateTime start, last;
+    readonly System.Collections.Generic.HashSet<string> pending = new System.Collections.Generic.HashSet<string>();
+    public string Read(string file, DateTime now) {
+        var info = new System.IO.FileInfo(file);
+        if (path != file || info.Length < offset || (info.Length == offset && stamp != info.LastWriteTimeUtc.Ticks)) {
+            path = file; offset = 0; start = DateTime.MinValue; pending.Clear();
+        }
+        stamp = info.LastWriteTimeUtc.Ticks;
+        if (offset < info.Length) {
+            using (var stream = System.IO.File.Open(file, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.ReadWrite)) {
+                long end = stream.Length;
+                stream.Position = offset;
+                long pos = offset;
+                byte[] buf = new byte[32768];
+                byte[] header = new byte[1024];
+                int used = 0;
+                while (pos < end) {
+                    int n = stream.Read(buf, 0, (int)Math.Min(end-pos, buf.Length));
+                    if (n == 0) break;
+                    for (int i=0; i<n; i++) {
+                        if (buf[i] == 10) {
+                            Parse(System.Text.Encoding.UTF8.GetString(header,0,used));
+                            used = 0; offset = pos+i+1;
+                        } else if (used < header.Length) header[used++] = buf[i];
+                    }
+                    pos += n;
+                }
+            }
+        }
+        if (start == DateTime.MinValue) return "";
+        int elapsed = Math.Max(0, (int)(now-start).TotalSeconds);
+        string state = pending.Count > 0 ? "工具等待" : (now-last).TotalSeconds >= 120 ? "疑似停滞" : "运行";
+        return state + " " + (elapsed/60).ToString("00") + ":" + (elapsed%60).ToString("00");
+    }
+    void Parse(string line) {
+        string header = line.Substring(0, Math.Min(line.Length,512));
+        var m = System.Text.RegularExpressions.Regex.Match(header,
+            "^\\{\"timestamp\":\"([^\"]+)\".*?\"type\":\"([^\"]+)\",\"payload\":\\{\"type\":\"([^\"]+)\"");
+        if (!m.Success) return;
+        DateTime time;
+        if (!DateTime.TryParse(m.Groups[1].Value, null, System.Globalization.DateTimeStyles.RoundtripKind, out time)) return;
+        time = time.ToUniversalTime();
+        string kind = m.Groups[2].Value, action = m.Groups[3].Value;
+        if (kind == "event_msg") {
+            if (action == "task_started") { start = time; pending.Clear(); }
+            if (action == "task_complete" || action == "turn_aborted" || action == "task_aborted") {
+                start = DateTime.MinValue; pending.Clear();
+            }
+        } else if (kind == "response_item" && (action.Contains("tool_call") || action.StartsWith("function_call"))) {
+            var id = System.Text.RegularExpressions.Regex.Match(header, "\"call_id\":\"([^\"]+)\"");
+            if (id.Success) {
+                if (action.EndsWith("_output")) pending.Remove(id.Groups[1].Value);
+                else pending.Add(id.Groups[1].Value);
+            }
+        }
+        last = time;
+    }
+}
+
+public static class HudRollout {
+    public static string Decoder;
+    // Keep the last MiB for the HUD. Only a requested detail view needs the whole stream.
+    public static System.IO.Stream Open(string file, bool tail) {
+        if (!file.EndsWith(".zst",StringComparison.OrdinalIgnoreCase))
+            return System.IO.File.Open(file,System.IO.FileMode.Open,System.IO.FileAccess.Read,System.IO.FileShare.ReadWrite);
+        string exe = Decoder;
+        if (!System.IO.File.Exists(exe)) throw new System.IO.FileNotFoundException("zstd unavailable");
+        var opts = new System.Diagnostics.ProcessStartInfo(exe, "-dcq -- \"" + file + "\"");
+        opts.UseShellExecute = false;
+        opts.CreateNoWindow = true;
+        opts.RedirectStandardOutput = true;
+        using (var proc = System.Diagnostics.Process.Start(opts)) {
+            var output = new System.IO.MemoryStream();
+            try {
+                var src = proc.StandardOutput.BaseStream;
+                byte[] buffer = new byte[65536];
+                const int limit = 1048576;
+                int n;
+                while ((n = src.Read(buffer,0,buffer.Length)) > 0) {
+                    if (tail && output.Length+n > limit*2) {
+                        Buffer.BlockCopy(output.GetBuffer(),(int)output.Length-limit,output.GetBuffer(),0,limit);
+                        output.SetLength(limit);
+                    }
+                    if (!tail && output.Length+n > 134217728) throw new System.IO.IOException("Detail exceeds limit");
+                    output.Write(buffer,0,n);
+                }
+                proc.WaitForExit();
+                if (proc.ExitCode != 0) throw new System.IO.IOException("Cannot decompress rollout");
+                output.Position = 0;
+                return output;
+            } catch {
+                output.Dispose();
+                if (!proc.HasExited) proc.Kill();
+                throw;
+            }
+        }
+    }
+}
+
 public class SqliteLog
 {
     [DllImport("winsqlite3.dll", CallingConvention = CallingConvention.Cdecl)]
@@ -748,7 +877,9 @@ public class SqliteLog
 
     public class ModelCharge {
         public string Model;
-        public long Requests;
+        public long Requests, Failed, Missing;
+        public string Route;
+        public bool Today;
         public double Amount;
     }
 
@@ -763,17 +894,33 @@ public class SqliteLog
         try {
             if (opened != 0) throw new InvalidOperationException("CC Switch database unavailable");
             string id = session.ToString("D");
-            string sql = "SELECT model, COUNT(*), SUM(CAST(total_cost_usd AS REAL)) " +
-                "FROM proxy_request_logs WHERE app_type='codex' AND session_id IN ('" + id + "','codex_" + id + "') " +
-                "GROUP BY model ORDER BY 3 DESC, model";
+            // Local calendar boundaries also handle 23/25-hour days.
+            DateTime day = DateTime.Today;
+            long start = new DateTimeOffset(day).ToUnixTimeSeconds();
+            long end = new DateTimeOffset(day.AddDays(1)).ToUnixTimeSeconds();
+            string route = "CASE WHEN data_source='codex_session' OR provider_id='_codex_session' THEN 'import' " +
+                "WHEN provider_id='codex-official' THEN 'official' ELSE 'provider' END";
+            string metrics = "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 1 ELSE 0 END), " +
+                "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN CAST(total_cost_usd AS REAL) ELSE 0 END), " +
+                "SUM(CASE WHEN status_code BETWEEN 200 AND 299 THEN 0 ELSE 1 END), " +
+                "SUM(CASE WHEN status_code BETWEEN 200 AND 299 AND COALESCE(CAST(total_cost_usd AS REAL),0)<=0 THEN 1 ELSE 0 END) ";
+            string source = "FROM proxy_request_logs WHERE app_type='codex' AND ";
+            string sql = "SELECT 0, model, " + route + ", " + metrics + source +
+                "session_id IN ('" + id + "','codex_" + id + "') GROUP BY 2,3 UNION ALL " +
+                "SELECT 1, '', " + route + ", " + metrics + source +
+                "created_at >= " + start + " AND created_at < " + end + " GROUP BY 3 ORDER BY 1,5 DESC";
             byte[] query = System.Text.Encoding.UTF8.GetBytes(sql + "\0");
             if (sqlite3_prepare_v2(db, query, query.Length, out stmt, IntPtr.Zero) != 0)
                 throw new InvalidOperationException("CC Switch billing table unavailable");
             var rows = new System.Collections.Generic.List<ModelCharge>();
             int status;
             while ((status = sqlite3_step(stmt)) == 100) {
-                rows.Add(new ModelCharge { Model = Marshal.PtrToStringUni(sqlite3_column_text16(stmt, 0)),
-                    Requests = sqlite3_column_int64(stmt, 1), Amount = sqlite3_column_double(stmt, 2) });
+                rows.Add(new ModelCharge {
+                    Today = sqlite3_column_int64(stmt, 0) != 0,
+                    Model = Marshal.PtrToStringUni(sqlite3_column_text16(stmt, 1)),
+                    Route = Marshal.PtrToStringUni(sqlite3_column_text16(stmt, 2)),
+                    Requests = sqlite3_column_int64(stmt, 3), Amount = sqlite3_column_double(stmt, 4),
+                    Failed = sqlite3_column_int64(stmt, 5), Missing = sqlite3_column_int64(stmt, 6) });
             }
             if (status != 101) throw new InvalidOperationException("CC Switch billing query interrupted");
             return rows.ToArray();
@@ -783,13 +930,47 @@ public class SqliteLog
         }
     }
 
-    public static string ThreadModel(string path, string threadId)
+    public static System.Collections.Generic.Dictionary<string,string> CloudTitles(string path) {
+        var result = new System.Collections.Generic.Dictionary<string,string>();
+        IntPtr db, stmt = IntPtr.Zero;
+        int opened = sqlite3_open_v2(path, out db, 1, IntPtr.Zero);
+        try {
+            if (opened != 0) throw new InvalidOperationException("Desktop catalog unavailable");
+            byte[] query = System.Text.Encoding.UTF8.GetBytes(
+                "SELECT thread_id, display_title FROM local_thread_catalog WHERE source_kind='chatgpt' " +
+                "AND missing_candidate=0 AND display_title IS NOT NULL AND display_title<>''\0");
+            if (sqlite3_prepare_v2(db, query, query.Length, out stmt, IntPtr.Zero) != 0)
+                throw new InvalidOperationException("Desktop catalog schema unavailable");
+            int status;
+            while ((status = sqlite3_step(stmt)) == 100) {
+                Guid id;
+                if (Guid.TryParse(Marshal.PtrToStringUni(sqlite3_column_text16(stmt,0)), out id))
+                    result[id.ToString("D")] = Marshal.PtrToStringUni(sqlite3_column_text16(stmt,1));
+            }
+            if (status != 101) throw new InvalidOperationException("Desktop catalog interrupted");
+            return result;
+        } finally {
+            if (stmt != IntPtr.Zero) sqlite3_finalize(stmt);
+            if (db != IntPtr.Zero) sqlite3_close(db);
+        }
+    }
+
+    public static string ThreadTotal(string path, Guid id) {
+        return Scalar(path, "SELECT CAST(tokens_used AS TEXT) FROM threads WHERE id='" + id.ToString("D") + "'");
+    }
+    public static string ThreadModel(string path, string threadId) {
+        return Scalar(path, "SELECT model FROM threads WHERE id = '" + threadId.Replace("'", "''") + "' LIMIT 1");
+    }
+    public static string UniqueTitle(string path, string title) {
+        return Scalar(path, "SELECT MIN(id) FROM threads WHERE archived=0 AND title='" +
+            title.Replace("'", "''") + "' HAVING COUNT(*)=1");
+    }
+    private static string Scalar(string path, string sql)
     {
         IntPtr db;
         if (sqlite3_open_v2(path, out db, 1, IntPtr.Zero) != 0) return null;
         try
         {
-            string sql = "SELECT model FROM threads WHERE id = '" + threadId.Replace("'", "''") + "' LIMIT 1";
             byte[] bytes = System.Text.Encoding.UTF8.GetBytes(sql + "\0");
             IntPtr stmt;
             if (sqlite3_prepare_v2(db, bytes, bytes.Length, out stmt, IntPtr.Zero) != 0) return null;
@@ -808,10 +989,43 @@ public class SqliteLog
     }
 }
 '@
-try { Add-Type -TypeDefinition $sqlCs } catch {}
+Add-Type -TypeDefinition $sqlCs
+$decoder = Get-Command zstd.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+[HudRollout]::Decoder = if ($decoder) { $decoder.Source } else { 'C:\msys64\mingw64\bin\zstd.exe' }
+$script:recentSessions = @{}
+$script:titleReader = $null
+try {
+    Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+    $refs = @([Windows.Automation.AutomationElement].Assembly.Location,
+              [Windows.Automation.ControlType].Assembly.Location, [Windows.Rect].Assembly.Location)
+    Add-Type -ReferencedAssemblies $refs -TypeDefinition @'
+using System;
+using System.Threading.Tasks;
+using System.Windows.Automation;
+public class HudTitleReader {
+    Task<string> pending;
+    // Run UI Automation outside the UI thread. Allow at most one outstanding read.
+    public string Read(IntPtr window) {
+        if (pending != null && !pending.IsCompleted) return null;
+        pending = Task.Run(delegate {
+            try {
+                var root = AutomationElement.FromHandle(window);
+                var doc = root.FindFirst(TreeScope.Descendants,
+                    new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Document));
+                if (doc != null && doc.Current.AutomationId == "RootWebArea") return doc.Current.Name;
+            } catch {}
+            return (string)null;
+        });
+        return pending.Wait(40) ? pending.Result : null;
+    }
+}
+'@
+    $script:titleReader = New-Object HudTitleReader
+} catch { $script:titleReader = $null }
+. (Join-Path $PSScriptRoot 'speed.ps1')
 
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
-$script:Version = '1.4.1'
+$script:Version = '1.5.3'
 $pidFile = Join-Path $here 'overlay.pid'
 $settingsFile = Join-Path $here 'overlay.json'
 $logFile = Join-Path $here 'overlay.log'
@@ -824,6 +1038,21 @@ if (Test-Path -LiteralPath $pidFile) {
     if ($oldPid -and (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) { exit }
 }
 
+# Detach from an interactive console so closing that PowerShell window cannot kill the HUD.
+if ($env:CODEX_HUD_DETACHED -ne '1') {
+    try {
+        $console = [Win32]::GetConsoleWindow()
+        if ($console -ne [IntPtr]::Zero -and [Win32]::IsWindowVisible($console)) {
+            $launcher = Join-Path $here 'launch.vbs'
+            if (Test-Path -LiteralPath $launcher) {
+                $env:CODEX_HUD_DETACHED = '1'
+                Start-Process -FilePath "$env:SystemRoot\System32\wscript.exe" -ArgumentList @('//nologo', ('"' + $launcher + '"')) -WindowStyle Hidden
+                exit
+            }
+        }
+    } catch {}
+}
+
 # rotate a bloated log
 if (Test-Path -LiteralPath $logFile) {
     try { if ((Get-Item -LiteralPath $logFile).Length -gt 2MB) { Remove-Item -LiteralPath $logFile -Force } } catch {}
@@ -831,7 +1060,7 @@ if (Test-Path -LiteralPath $logFile) {
 
 Set-Content -LiteralPath $pidFile -Value $PID -Encoding ASCII
 
-$settings = @{ x = $null; y = $null; fixed = $false; follow = $false; startup = $true; veil = $true; scale = 1.0; billing = '自动' }
+$settings = @{ x = $null; y = $null; fixed = $false; follow = $false; startup = $true; veil = $true; scale = 1.15; billing = '自动' }
 if (Test-Path -LiteralPath $settingsFile) {
     try {
         $loaded = Get-Content -LiteralPath $settingsFile -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -843,7 +1072,7 @@ if (Test-Path -LiteralPath $settingsFile) {
         if ($null -ne $loaded.veil) { $settings.veil = [bool]$loaded.veil }
         if ($loaded.billing -in @('自动','Magpie','CC Switch')) { $settings.billing = $loaded.billing }
         if ($null -ne $loaded.scale) { $settings.scale = [double]$loaded.scale }
-        if ($settings.scale -lt 0.7) { $settings.scale = 0.7 }
+        if ($settings.scale -lt 1.15) { $settings.scale = 1.15 }
         if ($settings.scale -gt 1.7) { $settings.scale = 1.7 }
     } catch {}
 }
@@ -867,11 +1096,7 @@ function Apply-Scale([double]$s) {
     $settings.scale = $s
     $form.SetScale($s)
     if ($script:popup) { $script:popup.SetScale($s) }
-    if ($script:sizeItems) {
-        foreach ($it in $script:sizeItems) {
-            $it.Checked = ([Math]::Abs([double]$it.Tag - $s) -lt 0.01)
-        }
-    }
+    Update-SizeMenu
     Save-Settings
 }
 
@@ -1046,30 +1271,61 @@ function Update-MagpieIndex {
     $script:magpieTask = $script:magpieWorker.BeginInvoke()
 }
 
+function Format-HudAmount($items) {
+    if (-not $items.Count) { return '暂无记录' }
+    $amount = ($items | Measure-Object Amount -Sum).Sum
+    if ($amount -le 0) { return '无可用金额' }
+    $prefix = if (($items | Measure-Object Missing -Sum).Sum) { '部分 ' } else { '' }
+    return $prefix + ('${0:N4}' -f $amount)
+}
+
+function Get-HudChargeRows($charges) {
+    $labels = @{official='官方'; provider='第三方'; import='导入'}
+    foreach ($today in @($false,$true)) {
+        $group = @($charges | Where-Object { $_.Today -eq $today })
+        if ($today) {
+            '今日 Codex 估算|' + (Format-HudAmount @($group | Where-Object { $_.Route -ne 'import' }))
+        }
+        foreach ($item in $group) {
+            if (!$item.Requests) { continue }
+            $label = $labels[$item.Route]
+            if ($today) { $label = "今日$label" } else { $label += ' ' + $item.Model }
+            if ($item.Route -eq 'import') { $label += '（另列）' }
+            "$label · $($item.Requests) 次|" + (Format-HudAmount @($item))
+        }
+        if ($group.Count) {
+            $failed = ($group | Measure-Object Failed -Sum).Sum
+            if ($failed) { "失败请求（未计入）|$failed 次" }
+        }
+    }
+    '官方按用量折算，非订阅扣款'
+}
+
 function Update-CostPopup {
-    if (-not $script:activeFile) { return }
+    if (!$script:activeFile -and !$script:activeCloud) { return }
     $title = 'CC Switch · 会话费用'
     $db = Join-Path $env:USERPROFILE '.cc-switch\cc-switch.db'
-    $match = [regex]::Match([IO.Path]::GetFileNameWithoutExtension($script:activeFile), '[0-9a-fA-F-]{36}$')
+    $billingId = [string]$script:lastId
+    if ($script:activeFile) {
+        $fileIds = [regex]::Matches([IO.Path]::GetFileNameWithoutExtension($script:activeFile), '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
+        if ($fileIds.Count -gt 0) { $billingId = $fileIds[0].Value }
+    }
     $session = [Guid]::Empty
     $rows = @('当前会话暂无费用记录')
     $hasCC = $false
     if ($settings.billing -eq 'Magpie' -or -not [IO.File]::Exists($db)) {
         $rows = @('未找到 CC Switch 数据库')
-    } elseif ([Guid]::TryParse($match.Value, [ref]$session)) {
+    } elseif ([Guid]::TryParse($billingId, [ref]$session)) {
         try {
             $charges = [SqliteLog]::SessionCharges($db, $session)
             if ($charges.Length -gt 0) {
                 $hasCC = $true
-                $total = ($charges | Measure-Object -Property Amount -Sum).Sum
-                $title += ('|${0:N4}' -f $total)
-                $rows = foreach ($charge in $charges) {
-                    '{0} · {1} 次|${2:N4}' -f $charge.Model, $charge.Requests, $charge.Amount
-                }
+                $title = 'CC Switch · 会话估算|' + (Format-HudAmount @($charges | Where-Object { !$_.Today -and $_.Route -ne 'import' }))
+                $rows = @(Get-HudChargeRows $charges)
             }
         } catch { $rows = @('暂时无法读取 CC Switch 费用记录') }
     }
-    if ($settings.billing -ne 'CC Switch' -and -not $hasCC -and [guid]::TryParse($match.Value,[ref]$session)) {
+    if ($settings.billing -ne 'CC Switch' -and -not $hasCC -and [guid]::TryParse($billingId,[ref]$session)) {
         Update-MagpieIndex
         $title = 'Magpie · 会话费用'
         $models = $script:magpieIndex[$session.ToString()]
@@ -1083,6 +1339,12 @@ function Update-CostPopup {
                 '{0} · {1} 次|{2}' -f $item.Model,$item.Requests,$cost
             }
         } else { $rows = @($script:magpieStatus) }
+    }
+    if ($script:activeCloud) {
+        $rows = @('ChatGPT 云端会话|本机无 Token 明细') + @($rows)
+        if ($hasCC -and !@($charges | Where-Object { !$_.Today }).Count) {
+            $title = '云端会话|无关联费用记录'
+        }
     }
     $script:popup.SetContent($title, [string[]]@($rows), '')
 }
@@ -1110,7 +1372,7 @@ function Get-SessionDetail([string]$file) {
     $sysChars = 0; $toolsChars = 0
     $toolTypes = @('CommandExecution', 'McpToolCall', 'WebSearch', 'FileChange', 'PatchApply', 'ImageGeneration', 'ComputerUse', 'ToolCall')
 
-    try { $fs = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite') } catch { return $null }
+    try { $fs = [HudRollout]::Open($file, $false) } catch { return $null }
     $rd = New-Object System.IO.StreamReader($fs, [Text.Encoding]::UTF8)
     try {
         while ($null -ne ($line = $rd.ReadLine())) {
@@ -1197,6 +1459,7 @@ function Show-InfoPopup([string]$seg) {
         Hide-CostPopup
         return
     }
+    if ($script:activeCloud) { Show-CostPopup; return }
     if (-not $script:activeFile) { return }
     Log ('info=' + $seg)
     $d = Get-SessionDetail $script:activeFile
@@ -1242,7 +1505,7 @@ function Show-InfoPopup([string]$seg) {
 
 function Show-CostPopup {
     if ($script:menuOpen) { return }
-    if (-not $script:popup -or -not $script:activeFile) { return }
+    if (!$script:popup -or (!$script:activeFile -and !$script:activeCloud)) { return }
     try { Update-CostPopup } catch { Log ('cost-err ' + $_.Exception.Message); return }
     $x = $form.Left
     $y = $form.Top + $form.Height + 6
@@ -1307,20 +1570,55 @@ $miDashboard = New-Object System.Windows.Forms.ToolStripMenuItem '打开统计�
 $miExit = New-Object System.Windows.Forms.ToolStripMenuItem '退出'
 $miSize = New-Object System.Windows.Forms.ToolStripMenuItem '窗口大小'
 $script:sizeItems = @()
-$sizeChoices = @(
-    @{ Name = '小'; Value = 0.85 },
-    @{ Name = '标准'; Value = 1.0 },
-    @{ Name = '大'; Value = 1.15 },
-    @{ Name = '特大'; Value = 1.3 }
-)
-foreach ($pair in $sizeChoices) {
-    $si = New-Object System.Windows.Forms.ToolStripMenuItem $pair.Name
-    $si.Tag = [double]$pair.Value
-    $si.Checked = ([Math]::Abs($settings.scale - [double]$pair.Value) -lt 0.01)
-    $si.Add_Click({ Apply-Scale ([double]$this.Tag) })
-    $miSize.DropDownItems.Add($si) | Out-Null
-    $script:sizeItems += $si
+function Update-SizeMenu {
+    $percent = [int][Math]::Round($settings.scale * 100)
+    $preset = $false
+    foreach ($item in $script:sizeItems) {
+        $item.Checked = $item.Tag -eq $percent
+        if ($item.Checked) { $preset = $true }
+    }
+    $miCustomSize.Checked = -not $preset
+    $miCustomSize.Text = if ($preset) { '自定义尺寸…' } else { "自定义尺寸（$percent%）…" }
 }
+foreach ($percent in 115,130,150,170) {
+    $label = if ($percent -eq 115) { '115%（最小）' } else { "$percent%" }
+    $item = New-Object System.Windows.Forms.ToolStripMenuItem $label
+    $item.Tag = $percent
+    $item.Add_Click({ param($sender,$eventArgs) Apply-Scale ($sender.Tag / 100.0) })
+    [void]$miSize.DropDownItems.Add($item)
+    $script:sizeItems += $item
+}
+[void]$miSize.DropDownItems.Add((New-Object System.Windows.Forms.ToolStripSeparator))
+$miCustomSize = New-Object System.Windows.Forms.ToolStripMenuItem
+[void]$miSize.DropDownItems.Add($miCustomSize)
+Update-SizeMenu
+$miCustomSize.Add_Click({
+    $dialog = New-Object System.Windows.Forms.Form -Property @{
+        Text = '自定义窗口大小'; FormBorderStyle = 'FixedDialog'; StartPosition = 'CenterParent'
+        ShowInTaskbar = $false; TopMost = $true; MinimizeBox = $false; MaximizeBox = $false
+        ClientSize = [Drawing.Size]::new(290,112)
+    }
+    try {
+        $label = New-Object System.Windows.Forms.Label -Property @{
+            Text = '缩放比例（115%–170%）'; AutoSize = $true; Location = [Drawing.Point]::new(12,19)
+        }
+        $number = New-Object System.Windows.Forms.NumericUpDown
+        $number.Maximum = 170
+        $number.Minimum = 115
+        $number.Value = [Math]::Round($settings.scale * 100)
+        $number.SetBounds(188,15,84,26)
+        $ok = New-Object System.Windows.Forms.Button -Property @{ Text = '确定'; DialogResult = 'OK' }
+        $cancel = New-Object System.Windows.Forms.Button -Property @{ Text = '取消'; DialogResult = 'Cancel' }
+        $ok.SetBounds(112,64,76,30)
+        $cancel.SetBounds(196,64,76,30)
+        $dialog.Controls.AddRange(@($label,$number,$ok,$cancel))
+        $dialog.AcceptButton = $ok
+        $dialog.CancelButton = $cancel
+        $dialog.ActiveControl = $number
+        $number.Select(0,$number.Text.Length)
+        if ($dialog.ShowDialog($form) -eq 'OK') { Apply-Scale ([double]$number.Value / 100.0) }
+    } finally { $dialog.Dispose() }
+})
 $billingMenu = New-Object System.Windows.Forms.ToolStripMenuItem '费用来源'
 foreach ($label in '自动','CC Switch','Magpie') {
     $entry = New-Object System.Windows.Forms.ToolStripMenuItem $label
@@ -1421,16 +1719,27 @@ function Get-ActiveThreadId {
 
 $script:sessionPaths = @{}
 function Get-SessionFile([string]$id) {
-    if (-not $id -or $id -eq 'draft') { return $null }
+    $guid = '[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+    if ($id -notmatch "^$guid$") { return $null }
     $dir = Join-Path $env:USERPROFILE '.codex\sessions'
-    if (-not (Test-Path -LiteralPath $dir)) { return $null }
-    if ($script:sessionPaths[$id] -and [IO.File]::Exists($script:sessionPaths[$id])) {
-        return Get-Item -LiteralPath $script:sessionPaths[$id]
+    # rollout 文件的第二个 GUID 标识分段，只有第一个是会话 ID。
+    $pattern = '^rollout-.*?-' + $id + '(?:_' + $guid + ')?\.jsonl(?:\.zst)?$'
+    $cached = $script:sessionPaths[$id]
+    $now = [DateTime]::UtcNow
+    if (-not $script:sessionChecked) { $script:sessionChecked = @{} }
+    if ($cached -and [IO.Path]::GetFileName($cached) -match $pattern -and
+        !($cached.EndsWith('.zst') -and [IO.File]::Exists($cached.Substring(0,$cached.Length-4))) -and
+        $script:sessionChecked[$id] -gt $now.AddSeconds(-5) -and [IO.File]::Exists($cached)) {
+        return Get-Item -LiteralPath $cached
     }
-    $found = Get-ChildItem -LiteralPath $dir -Recurse -Filter ('*' + $id + '*.jsonl') -File -ErrorAction SilentlyContinue |
-        Sort-Object LastWriteTime -Descending |
+    $found = Get-ChildItem -LiteralPath $dir -Recurse -Filter "rollout-*-$id*.jsonl*" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $pattern } |
+        Sort-Object LastWriteTimeUtc, @{Expression={$_.Extension -eq '.jsonl'}}, Name -Descending |
         Select-Object -First 1
-    if ($found) { $script:sessionPaths[$id] = $found.FullName }
+    if ($found) {
+        $script:sessionPaths[$id] = $found.FullName
+        $script:sessionChecked[$id] = $now
+    }
     return $found
 }
 
@@ -1444,11 +1753,11 @@ function Get-LatestSession {
 
 function Read-Stats([string]$file, [string]$modelFallback = '') {
     if (-not $file) { return $null }
-    $len = (Get-Item -LiteralPath $file).Length
-    $read = [int][Math]::Min(1048576, $len)
-    $buf = New-Object byte[] $read
-    $fs = [IO.File]::Open($file, 'Open', 'Read', 'ReadWrite')
+    $fs = [HudRollout]::Open($file, $true)
     try {
+        $len = $fs.Length
+        $read = [int][Math]::Min(1048576, $len)
+        $buf = New-Object byte[] $read
         [void]$fs.Seek($len - $read, 'Begin')
         $got = 0
         while ($got -lt $read) {
@@ -1465,32 +1774,41 @@ function Read-Stats([string]$file, [string]$modelFallback = '') {
 
     $records = New-Object System.Collections.ArrayList
     $thread = $null
+    $legacy = $null
     $window = 0
     $model = ''
 
     for ($i = $lines.Count - 1; $i -ge 0; $i--) {
         $line = $lines[$i]
-        if ($line -like '*"token_usage_record"*') {
+        # Only inspect the record header. Tool output can contain megabytes of arbitrary text.
+        $head = $line.Substring(0,[Math]::Min(200,$line.Length))
+        if ($head.Contains('"type":"token_usage_record"')) {
             try { $o = $line | ConvertFrom-Json } catch { continue }
             if ($o.payload -and $o.payload.usage) {
                 [void]$records.Add([pscustomobject]@{
                     ts     = $o.timestamp
+                    turn_id = $o.payload.turn_id
                     usage  = $o.payload.usage
                     thread = $o.payload.thread_token_usage
                 })
                 if ($null -eq $thread -and $o.payload.thread_token_usage) { $thread = $o.payload.thread_token_usage }
             }
-            if ($records.Count -ge 8 -and $window -gt 0 -and $model) { break }
-        } elseif ($line -like '*"token_count"*') {
+            if ($records.Count -ge 8 -and $window -gt 0 -and ($model -or $modelFallback)) { break }
+        } elseif (!$legacy -and $head.Contains('"type":"token_count"')) {
             try { $o = $line | ConvertFrom-Json } catch { continue }
+            if ($o.payload.info.last_token_usage) { $legacy = $o.payload.info }
             if ($o.payload.info.model_context_window -gt 0) { $window = [int]$o.payload.info.model_context_window }
-        } elseif ($line -like '*"turn_context"*') {
+        } elseif (!$modelFallback -and !$model -and $head.Contains('"type":"turn_context"')) {
             try { $o = $line | ConvertFrom-Json } catch { continue }
             if (-not $model -and $o.payload.model) { $model = [string]$o.payload.model }
-            if ($records.Count -ge 8 -and $window -gt 0 -and $model) { break }
+            if ($records.Count -ge 8 -and $window -gt 0 -and ($model -or $modelFallback)) { break }
         }
     }
 
+    if ($records.Count -eq 0 -and $legacy) {
+        $thread = $legacy.total_token_usage
+        [void]$records.Add(@{usage=$legacy.last_token_usage})
+    }
     if ($records.Count -eq 0) { return $null }
 
     $latest = $records[0]
@@ -1507,20 +1825,7 @@ function Read-Stats([string]$file, [string]$modelFallback = '') {
     $ctxPct = 0.0
     if ($window -gt 0) { $ctxPct = 100.0 * [double]$u.input_tokens / $window }
 
-    $speed = 0.0
-    $n = [Math]::Min($records.Count, 6)
-    if ($n -ge 2) {
-        try {
-            $tNew = [DateTimeOffset]::Parse($records[0].ts).ToUnixTimeMilliseconds()
-            $tOld = [DateTimeOffset]::Parse($records[$n - 1].ts).ToUnixTimeMilliseconds()
-            $dt = ($tNew - $tOld) / 1000.0
-            if ($dt -ge 1.0) {
-                $sum = 0.0
-                for ($k = 0; $k -lt $n; $k++) { $sum += [double]$records[$k].usage.output_tokens }
-                $speed = $sum / $dt
-            }
-        } catch {}
-    }
+    $speed = Get-HudSpeed $records
 
     if (-not $model -and $modelFallback) { $model = $modelFallback }
     if (-not $model) { $model = 'Codex' }
@@ -1571,12 +1876,11 @@ function Get-HeaderTitle {
     try {
         Init-Ocr
         if (-not $script:ocrEngine) { return $null }
-        $p = Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue |
-            Where-Object { $_.MainWindowHandle -ne 0 } |
-            Select-Object -First 1
-        if (-not $p) { return $null }
+        $target = $script:chatHandle
+        if ($target -eq [IntPtr]::Zero -or [Win32]::GetForegroundWindow() -ne $target -or
+            [Win32]::IsIconic($target)) { return $null }
         $r = New-Object Win32+RECT
-        if (-not [Win32]::GetWindowRect($p.MainWindowHandle, [ref]$r)) { return $null }
+        if (-not [Win32]::GetWindowRect($target, [ref]$r)) { return $null }
         $w = $r.Right - $r.Left
         $h = $r.Bottom - $r.Top
         if ($w -lt 400 -or $h -lt 300) { return $null }
@@ -1587,21 +1891,21 @@ function Get-HeaderTitle {
         $win = New-Object System.Drawing.Bitmap $w, $h
         $gw = [System.Drawing.Graphics]::FromImage($win)
         $hdc = $gw.GetHdc()
-        [void][Win32]::PrintWindow($p.MainWindowHandle, $hdc, 2)
-        $gw.ReleaseHdc($hdc)
-        $gw.Dispose()
+        try { $ok = [Win32]::PrintWindow($target, $hdc, 2) }
+        finally { $gw.ReleaseHdc($hdc); $gw.Dispose() }
+        if (-not $ok) { $win.Dispose(); return $null }
         $bmp = New-Object System.Drawing.Bitmap $cw, $ch
         $g = [System.Drawing.Graphics]::FromImage($bmp)
         $g.DrawImage($win, (New-Object System.Drawing.Rectangle 0, 0, $cw, $ch), (New-Object System.Drawing.Rectangle $x, $y, $cw, $ch), [System.Drawing.GraphicsUnit]::Pixel)
         $g.Dispose()
         $win.Dispose()
-        $tmp = Join-Path $env:TEMP 'codex-hud-ocr.png'
+        $tmp = Join-Path $env:TEMP "codex-hud-ocr-$PID.png"
         $bmp.Save($tmp, [System.Drawing.Imaging.ImageFormat]::Png)
         $bmp.Dispose()
 
         $bytes = [IO.File]::ReadAllBytes($tmp)
         $sha = [System.Security.Cryptography.SHA1]::Create()
-        $hash = [BitConverter]::ToString($sha.ComputeHash($bytes))
+        $hash = [string]$target + '|' + [BitConverter]::ToString($sha.ComputeHash($bytes))
         $sha.Dispose()
         if ($script:lastOcrHash -eq $hash) { return $script:lastOcrText }
 
@@ -1613,9 +1917,8 @@ function Get-HeaderTitle {
         $sb = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $res = Await ($script:ocrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
         $script:lastOcrHash = $hash
-        $script:lastOcrText = $res.Text
-        Log ('ocr=[' + $res.Text + ']')
-        return $res.Text
+        $script:lastOcrText = if ($res.Lines.Count) { $res.Lines[0].Text } else { '' }
+        return $script:lastOcrText
         } finally {
             if ($sb -is [IDisposable]) { $sb.Dispose() }
             if ($stream -is [IDisposable]) { $stream.Dispose() }
@@ -1633,13 +1936,23 @@ $script:lastOcrHash = $null
 $script:lastOcrText = $null
 $script:lastLogKey = $null
 $script:lastState = $null
+$script:cloudTitles = @{}
+$script:activeCloud = $false
 function Get-ThreadIndex {
     $path = Join-Path $env:USERPROFILE '.codex\session_index.jsonl'
     $stamp = $null
     if (Test-Path -LiteralPath $path) {
         try { $stamp = (Get-Item -LiteralPath $path).LastWriteTimeUtc.Ticks } catch {}
     }
+    # The desktop app writes new titles to the SQLite WAL before checkpointing.
+    $catalog = Join-Path $HOME '.codex\sqlite\codex.db'
+    $stamp = "$stamp|$([IO.File]::GetLastWriteTimeUtc($catalog).Ticks)|$([IO.File]::GetLastWriteTimeUtc($catalog+'-wal').Ticks)"
     if ($script:idxCache -and $script:idxStamp -eq $stamp) { return $script:idxCache }
+    $loaded = $true
+    if ([IO.File]::Exists($catalog)) {
+        try { $script:cloudTitles = [SqliteLog]::CloudTitles($catalog) }
+        catch { $loaded = $false }
+    } else { $script:cloudTitles = @{} }
     $list = @()
     if (Test-Path -LiteralPath $path) {
         try {
@@ -1654,8 +1967,11 @@ function Get-ThreadIndex {
             }
         } catch {}
     }
+    foreach ($pair in $script:cloudTitles.GetEnumerator()) {
+        $list += [pscustomobject]@{id=$pair.Key; name=$pair.Value}
+    }
     $script:idxCache = $list
-    $script:idxStamp = $stamp
+    if ($loaded) { $script:idxStamp = $stamp }
     return $list
 }
 
@@ -1681,58 +1997,133 @@ function Get-Dice([string]$a, [string]$b) {
     return (2.0 * $common) / ($ca + $cb)
 }
 
+function Resolve-DocumentTitle([string]$title) {
+    if (!$title -or $title -in @('ChatGPT','Codex')) { return }
+    $index = Get-ThreadIndex
+    if ($script:directStamp -ne $script:idxStamp -or !$script:directNames) {
+        $latest = @{}
+        foreach ($row in $index) { $latest[$row.id] = $row.name }
+        $script:directNames = @{}
+        foreach ($key in $latest.Keys) {
+            $name = $latest[$key]
+            if ($script:directNames.ContainsKey($name)) { $script:directNames[$name] = $null }
+            else { $script:directNames[$name] = $key }
+        }
+        $script:directStamp = $script:idxStamp
+    }
+    if ($script:directNames.ContainsKey($title)) { return $script:directNames[$title] }
+    # Some older conversations have no session_index.jsonl entry.
+    return [SqliteLog]::UniqueTitle((Join-Path $HOME '.codex\state_5.sqlite'),$title)
+}
+
 function Get-ActiveThreadIdByTitle {
     $text = Get-HeaderTitle
     if (-not $text) { return $null }
-    $norm = Normalize-Text $text
+    $norm = (Normalize-Text $text) -replace '^[\[\]□]+','' -replace '[∨⌄]$','' -creplace '(?<=[\u4e00-\u9fff])v$',''
     if ($norm.Length -lt 2) { return $null }
+    # OCR sometimes includes the small header icon before a numeric chat title.
+    $norm = $norm -replace '^[曰日口](?=\d+$)', ''
+    $norm = $norm -replace '(…|\.{3})$', ''
+    if ($norm.Length -lt 2) { return $null }
+    # 同一会话可能多次写入索引，只比较不同会话的最新标题。
+    $names = @{}
+    foreach ($e in Get-ThreadIndex) { $names[$e.id] = $e.name }
     $best = $null
     $bestScore = 0.0
-    foreach ($e in Get-ThreadIndex) {
-        $n = Normalize-Text $e.name
-        if ($n.Length -lt 2) { continue }
-        $score = Get-Dice $norm $n
-        if ($norm.Contains($n) -or $n.Contains($norm)) { $score = 1.0 }
+    $runnerUp = 0.0
+    foreach ($key in $names.Keys) {
+        $n = (Normalize-Text $names[$key]) -replace '(…|\.{3})$', ''
+        if ($n -eq $norm) { $score = 3.0 }
+        elseif ($norm.Length -ge 4 -and $n.StartsWith($norm, [StringComparison]::OrdinalIgnoreCase)) { $score = 2.0 }
+        elseif ($norm.Length -ge 6 -and $n.EndsWith($norm, [StringComparison]::OrdinalIgnoreCase)) { $score = 1.8 }
+        elseif ($norm.Length -ge 6 -and $norm -notmatch '^\d+$') { $score = Get-Dice $norm $n }
+        else { continue }
         if ($score -gt $bestScore) {
-            $best = $e
+            $runnerUp = $bestScore
+            $best = $key
             $bestScore = $score
-        }
+        } elseif ($score -gt $runnerUp) { $runnerUp = $score }
     }
-    if ($best -and $bestScore -ge 0.55) {
-        return [string]$best.id
-    }
+    if ($bestScore -ge 0.75 -and ($bestScore - $runnerUp) -ge 0.1) { return $best }
     return $null
 }
 
-function Get-ChatState {    $procs = Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue
-    if (-not $procs) { return 'none' }
-    $win = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
-    if (-not $win) { return 'hidden' }
-    if ([Win32]::IsIconic($win.MainWindowHandle)) { return 'hidden' }
+$script:chatHandle = [IntPtr]::Zero
+function Get-ChatState {
     $fg = [Win32]::GetForegroundWindow()
     $fgPid = [uint32]0
     [void][Win32]::GetWindowThreadProcessId($fg, [ref]$fgPid)
-    $fgProc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
-    if ($fgPid -eq $PID) { return 'foreground' }
-    if ($fgProc -and $fgProc.ProcessName -eq 'ChatGPT') { return 'foreground' }
-    return 'background'
+    $procs = @(Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue)
+    $visible = $false
+    foreach ($proc in $procs) {
+        # 同一进程可有多个窗口，MainWindowHandle 不一定是前台窗口。
+        if ($proc.Id -eq $fgPid -and [Win32]::IsWindowVisible($fg) -and -not [Win32]::IsIconic($fg)) {
+            $script:chatHandle = $fg
+            return 'foreground'
+        }
+        if ($proc.MainWindowHandle -ne [IntPtr]::Zero -and -not [Win32]::IsIconic($proc.MainWindowHandle)) {
+            $visible = $true
+        }
+    }
+    $target = $script:chatHandle
+    if ($target -ne [IntPtr]::Zero -and [Win32]::IsWindowVisible($target) -and -not [Win32]::IsIconic($target)) {
+        $owner = [uint32]0
+        [void][Win32]::GetWindowThreadProcessId($target, [ref]$owner)
+        if ($procs.Id -contains $owner) {
+            if ($fgPid -eq $PID) { return 'foreground' }
+            return 'background'
+        }
+    }
+    $script:chatHandle = [IntPtr]::Zero
+    if (-not $procs.Count) { return 'none' }
+    if ($visible) { return 'background' }
+    return 'hidden'
 }
 
-function Move-Follow {
-    $p = Get-Process -Name 'ChatGPT' -ErrorAction SilentlyContinue |
-        Where-Object { $_.MainWindowHandle -ne 0 } |
-        Select-Object -First 1
-    if (-not $p) { return }
-    if ([Win32]::IsIconic($p.MainWindowHandle)) { return }
-    $r = New-Object Win32+RECT
-    if (-not [Win32]::GetWindowRect($p.MainWindowHandle, [ref]$r)) { return }
-    $w = $r.Right - $r.Left
-    $h = $r.Bottom - $r.Top
-    if ($w -le 200 -or $h -le 200) { return }
-    $x = $r.Right - $form.Width - 24
-    $y = $r.Top + 48
-    if ($y -lt $r.Top) { $y = $r.Top + 48 }
-    $form.Location = New-Object System.Drawing.Point($x, $y)
+function Sync-Follow {
+    $target = [IntPtr]::Zero
+    if ($form.Visible -and $miFollow.Checked -and -not $miFixed.Checked) { $target = $script:chatHandle }
+    $form.SetFollowTarget($target)
+}
+
+function Get-HudSessionEntry($f, $dbModel, $statsKey) {
+    $entry = $script:recentSessions[$f.FullName]
+    if (!$entry) {
+        if ($script:recentSessions.Count -ge 12) {
+            $oldest = $script:recentSessions.Values | Sort-Object Used | Select-Object -First 1
+            $script:recentSessions.Remove($oldest.Path)
+        }
+        $entry = @{ Path=$f.FullName; Activity=(New-Object HudActivity) }
+        $script:recentSessions[$f.FullName] = $entry
+    }
+    $entry.Used = [datetime]::UtcNow
+    if ($entry.Key -ne $statsKey) {
+        try {
+            $entry.Stats = Read-Stats $f.FullName $dbModel
+            $entry.Key = $statsKey
+        } catch {
+            $entry.Stats = $null
+            if ($f.Extension -eq '.zst') { $entry.Key = $statsKey }
+        }
+    }
+    return $entry
+}
+
+function Show-CloudSession([string]$id, [string]$source) {
+    $script:activeFile = ''
+    $name = $script:cloudTitles[$id]
+    $elements = [Globalization.StringInfo]::new($name)
+    if ($elements.LengthInTextElements -gt 18) { $name = $elements.SubstringByTextElements(0,18) + '…' }
+    $form.Model = "云端 · $name"
+    $form.Speed = '本机无用量明细'
+    $form.Tokens = $form.Cache = ''
+    $form.Pct = 0
+    if ($script:lastLogKey -ne "cloud|$id") {
+        Log ("id=$id source=$source kind=chatgpt")
+        $script:lastLogKey = "cloud|$id"
+    }
+    $form.Render()
+    if ($script:popup.Visible -and !$script:popupPinned) { Show-CostPopup }
 }
 
 function Update-Hud {
@@ -1742,6 +2133,7 @@ function Update-Hud {
     if ($state -ne 'none') { $script:sawChat = $true }
     if ($state -ne $script:lastState) { Log ('state=' + $state); $script:lastState = $state }
 
+    $timer.Interval = if ($state -eq 'foreground') { 180 } else { 400 }
     if ($state -eq 'none') {
         Hide-CostPopup
         if ($form.Visible) { $form.Hide() }
@@ -1755,59 +2147,67 @@ function Update-Hud {
         if ($form.Visible) { $form.Hide() }
     }
 
-    if (-not $show) { return }
+    Sync-Follow
+    if (-not $show -or $form.FollowingMotion) { return }
 
     $id = $null
-    $source = ''
-    if (-not $script:menuOpen) {
-        try { $id = Get-ActiveThreadIdByTitle } catch {}
-        if ($id) { $source = 'ocr' }
-        else {
-            $logHit = Get-ActiveThreadIdFromLogs
-            if ($logHit -and $logHit.age -ge 0 -and $logHit.age -le 4) {
-                $id = $logHit.id
-                $source = 'logs'
+    $source = 'waiting'
+    $target = $script:chatHandle
+    # 全局日志、工作区首个标签及最新写入文件均无法证明当前窗口的会话。
+    if ($target -ne [IntPtr]::Zero) {
+        if ($state -eq 'foreground' -and -not $script:menuOpen -and [Win32]::GetForegroundWindow() -eq $target) {
+            if ($script:titleReader) {
+                try { $id = Resolve-DocumentTitle ($script:titleReader.Read($target)) } catch {}
+                if ($id) { $source = 'uia' }
             }
+            if (!$id) {
+                try { $id = Get-ActiveThreadIdByTitle } catch {}
+                if ($id) { $source = 'ocr' }
+            }
+            if ([Win32]::GetForegroundWindow() -ne $target) { return }
+        } elseif ($target -eq $script:lastSessionHandle) {
+            $id = $script:lastId
+            $source = 'last'
         }
     }
-    if (-not $id -and -not $script:menuOpen) {
-        $latest = Get-LatestSession
-        if ($latest -and ((Get-Date) - $latest.LastWriteTime).TotalSeconds -le 90) {
-            $m = [regex]::Match($latest.Name, '([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\.jsonl$')
-            if ($m.Success) { $id = $m.Groups[1].Value; $source = 'latest' }
-        }
-    }
-    if (-not $id -and $script:lastId) { $id = $script:lastId; $source = 'last' }
-    if (-not $id) {
-        try { $id = Get-ActiveThreadId } catch {}
-        $source = 'state'
-    }
-    if ($id -and $id -ne $script:lastId) { Hide-CostPopup }
-    if ($id) { $script:lastId = $id }
+    if ($id -and $id -eq $script:lastId -and $target -eq $script:lastSessionHandle -and
+        ($script:activeFile -or $script:activeCloud) -and [datetime]::UtcNow -lt $script:nextStats) { return }
+    $script:nextStats = [datetime]::UtcNow.AddMilliseconds(550)
+    if ($id -ne $script:lastId) { Hide-CostPopup }
+    $script:lastSessionHandle = $target
+    $script:lastId = $id
+    $script:activeCloud = $id -and $script:cloudTitles.ContainsKey([string]$id)
+    if ($script:activeCloud) { Show-CloudSession $id $source; return }
     $f = $null
-    if ($id -and $id -ne 'draft') { $f = Get-SessionFile $id }
-    if (-not $f -and -not $id) { $f = Get-LatestSession }
+    if ($id) { $f = Get-SessionFile $id }
     $script:activeFile = if ($f) { $f.FullName } else { '' }
-
-    if (-not $f) {
-        $form.Model = '等待消息'
-        $form.Speed = ''
-        $form.Tokens = ''
-        $form.Cache = ''
-        $form.Pct = 0
-        $form.Render()
-        return
-    }
 
     $s = $null
     $dbModel = ''
-    if ($id -and $id -ne 'draft') { try { $dbModel = Get-ThreadModel $id } catch {} }
-    $statsKey = $f.FullName + '|' + $f.Length + '|' + $f.LastWriteTimeUtc.Ticks + '|' + $dbModel
-    if ($statsKey -eq $script:statsKey) { $s = $script:cachedStats }
-    else {
-        try { $s = Read-Stats $f.FullName $dbModel } catch { $s = $null }
-        $script:statsKey = $statsKey
-        $script:cachedStats = $s
+    if ($id) { $dbModel = Get-ThreadModel $id }
+    if ($f) {
+        $statsKey = $f.FullName + '|' + $f.Length + '|' + $f.LastWriteTimeUtc.Ticks + '|' + $dbModel
+        $entry = Get-HudSessionEntry $f $dbModel $statsKey
+        $s = $entry.Stats
+    }
+    if (!$s -and $id) {
+        $total = [long][SqliteLog]::ThreadTotal((Join-Path $HOME '.codex\state_5.sqlite'),[guid]$id)
+        if ($total -gt 0) {
+            $form.Model = if ($dbModel) { $dbModel } else { 'Codex' }
+            $form.Speed = '历史汇总'
+            $form.Tokens = ('{0} tok' -f (Fmt-Tok $total))
+            $form.Cache = ''
+            $form.Pct = 0
+            $form.Render()
+            return
+        }
+    }
+    if (!$f) {
+        $form.Model = if ($id) { '等待消息' } else { '正在识别会话' }
+        $form.Speed = $form.Tokens = $form.Cache = ''
+        $form.Pct = 0
+        $form.Render()
+        return
     }
     if ($s -and $script:lastStatsLog -ne $id) {
         Log ('model=' + $s.Model + ' total=' + $s.Total)
@@ -1821,20 +2221,25 @@ function Update-Hud {
         $form.Cache = ''
         $form.Pct = 0
     } else {
-        $form.Model = $s.Model
+        $form.Model = if ($dbModel) { $dbModel } else { $s.Model }
         $form.Speed = if ($s.Speed -ge 1) { ('{0:N0} tok/s' -f $s.Speed) } else { '—' }
         $form.Tokens = ('{0} tok' -f (Fmt-Tok $s.Total))
         $form.Cache = ('缓存命中 {0}%' -f $s.Cache)
         $form.Pct = $s.Ctx
     }
-    if ($script:lastLogKey -ne ($id + '|' + $f.FullName)) {
+    try {
+        $status = if ($f.Extension -ne '.zst') { $entry.Activity.Read($f.FullName, [DateTime]::UtcNow) }
+        if ($status -like '疑似停滞*') { $form.Speed = $status }
+        elseif ($status) { $form.Speed = "$status · $($form.Speed)" }
+    } catch { Log ('activity-err ' + $_.Exception.Message) }
+    if ($script:lastLogKey -ne ($id + '|' + $f.FullName + '|' + $source)) {
         Log ('id=' + $id + ' source=' + $source + ' file=' + $f.Name)
-        $script:lastLogKey = $id + '|' + $f.FullName
+        $script:lastLogKey = $id + '|' + $f.FullName + '|' + $source
     }
     $form.Render()
     if ($script:popup.Visible -and -not $script:popupPinned) { try { Show-CostPopup } catch {} }
 
-    if ($miFollow.Checked -and -not $miFixed.Checked) { Move-Follow }
+
 }
 
 # 初始位置
@@ -1845,10 +2250,10 @@ $form.Location = New-Object System.Drawing.Point($x, $y)
 
 $miFixed.Add_Click({
     $form.FixedPos = $miFixed.Checked
-    if ($miFixed.Checked) { $miFollow.Checked = $false }
+    if ($miFixed.Checked) { $miFollow.Checked = $false }; Sync-Follow
     Save-Settings
 })
-$miFollow.Add_Click({ Save-Settings })
+$miFollow.Add_Click({ Sync-Follow; Save-Settings })
 $miVeil.Add_Click({ $form.Veil = $miVeil.Checked; $form.Render(); $popup.DarkText = (-not $miVeil.Checked); Hide-CostPopup; Save-Settings })
 $miStartup.Add_Click({ Set-Startup $miStartup.Checked; Save-Settings })
 $miRefresh.Add_Click({ Update-Hud })
@@ -1900,12 +2305,17 @@ $form.add_SegmentClick({ if ($form.ClickedSegment) { Show-InfoPopup $form.Clicke
 $form.add_HoverLeave({ $hideCostTimer.Stop(); $hideCostTimer.Start() })
 $popup.Add_MouseEnter({ $script:popupHover = $true; $hideCostTimer.Stop() })
 $popup.Add_MouseLeave({ $script:popupHover = $false; $hideCostTimer.Stop(); $hideCostTimer.Start() })
-$form.Add_VisibleChanged({ if (-not $form.Visible) { Hide-CostPopup } })
+$form.Add_VisibleChanged({ if (-not $form.Visible) { $form.SetFollowTarget([IntPtr]::Zero); Hide-CostPopup } })
 
 $timer = New-Object System.Windows.Forms.Timer
-$timer.Interval = 650
+$timer.Interval = 180
 $timer.Add_Tick({
-    try { Update-Hud } catch {}
+    try { Update-Hud } catch {
+        if ($script:lastHudError -ne $_.Exception.Message) {
+            $script:lastHudError = $_.Exception.Message
+            Log ('hud-err ' + $script:lastHudError)
+        }
+    }
     try { [void][Win32]::SetWindowPos($form.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) } catch {}
     try { if ($script:popup -and $script:popup.Visible) { [void][Win32]::SetWindowPos($script:popup.Handle, [IntPtr](-1), 0, 0, 0, 0, 0x0001 -bor 0x0002 -bor 0x0010) } } catch {}
 })
@@ -1938,10 +2348,3 @@ if ($CostTest) {
 
 $timer.Stop()
 if (Test-Path -LiteralPath $pidFile) { Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue }
-
-
-
-
-
-
-
